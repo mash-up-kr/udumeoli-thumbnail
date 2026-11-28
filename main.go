@@ -15,7 +15,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"thumbnailer/internal/crypto"
@@ -30,9 +29,8 @@ import (
 )
 
 type ProcessRequest struct {
-	ID         int64  `json:"id"`
-	ImageURL   string `json:"image_url"`
-	RetryCount int    `json:"-"`
+	ID       int64  `json:"id"`
+	ImageURL string `json:"image_url"`
 }
 
 type ProcessResponse struct {
@@ -133,9 +131,15 @@ func main() {
 	// Buffer size of 1000 allows handling large bursts without rejecting requests
 	queue := make(chan ProcessRequest, 1000)
 
-	// Scheduler: Periodically fetch missed thumbnails from DB
-	// We manage the retry count for these purely in-memory using a map
-	var schedulerFailTracker sync.Map
+	enqueue := func(req ProcessRequest) bool {
+		select {
+		case queue <- req:
+			return true
+		default:
+			return false
+		}
+	}
+
 	go func() {
 		log.Println("Scheduler started. Polling for missed thumbnails every 5 minutes...")
 		ticker := time.NewTicker(5 * time.Minute)
@@ -156,22 +160,10 @@ func main() {
 			log.Printf("Scheduler: Found %d missing thumbnails", len(ids))
 
 			for _, id := range ids {
-				// Check global tracker
-				val, _ := schedulerFailTracker.LoadOrStore(id, 0)
-				attempts := val.(int)
-				if attempts >= 3 {
-					log.Printf("Scheduler: ID %d has already failed 3 times globally in memory, skipping", id)
-					continue
-				}
-				schedulerFailTracker.Store(id, attempts+1)
-
-				// Don't block the scheduler if queue is full
-				select {
-				case queue <- ProcessRequest{ID: id, RetryCount: 0}:
+				if enqueue(ProcessRequest{ID: id}) {
 					log.Printf("Scheduler: Queued missing thumbnail for ID %d", id)
-				default:
-					log.Printf("Scheduler: Queue full, skipped queuing ID %d for now", id)
-					schedulerFailTracker.Store(id, attempts) // Revert attempt count since we didn't queue
+				} else {
+					log.Printf("Scheduler: Queue full, skipped ID %d", id)
 				}
 			}
 		}
@@ -180,27 +172,40 @@ func main() {
 	go func() {
 		log.Println("Background worker started. Waiting for jobs...")
 		for req := range queue {
-			log.Printf("Worker: Processing thumbnail for ID %d (Attempt %d)", req.ID, req.RetryCount+1)
 			ctx := context.Background()
+			failures, err := database.ThumbnailFailures(ctx, req.ID)
+			if err != nil {
+				log.Printf("Worker: Failed to check thumbnail status for ID %d: %v", req.ID, err)
+				continue
+			}
+			if failures >= db.MaxThumbnailFailures {
+				log.Printf("Worker: ID %d excluded after %d failures", req.ID, failures)
+				continue
+			}
+			log.Printf("Worker: Processing thumbnail for ID %d (Attempt %d)", req.ID, failures+1)
 
 			handleFailure := func(reason string, err error, retriable bool) {
 				log.Printf("Worker: %s for ID %d: %v", reason, req.ID, err)
-				if !retriable {
-					log.Printf("Worker: Fatal (non-retriable) error for ID %d. Giving up immediately.", req.ID)
+				failures, recordErr := database.RecordThumbnailFailure(ctx, req.ID)
+				if recordErr != nil {
+					log.Printf("Worker: Failed to persist failure for ID %d: %v", req.ID, recordErr)
 					return
 				}
-
-				if req.RetryCount < 3 {
-					req.RetryCount++
-					go func(r ProcessRequest) {
-						delay := time.Duration(r.RetryCount*5) * time.Second
-						log.Printf("Worker: Retrying ID %d in %v...", r.ID, delay)
-						time.Sleep(delay)
-						queue <- r
-					}(req)
-				} else {
-					log.Printf("Worker: Giving up on ID %d after %d retries", req.ID, req.RetryCount)
+				if failures >= db.MaxThumbnailFailures {
+					log.Printf("Worker: ID %d excluded after %d failures", req.ID, failures)
+					return
 				}
+				if !retriable {
+					return
+				}
+				go func(r ProcessRequest, failures int) {
+					time.Sleep(time.Duration(failures*5) * time.Second)
+					select {
+					case queue <- r:
+					default:
+						// Scheduler can pick it up later.
+					}
+				}(req, failures)
 			}
 
 			// 1. Fetch info from DB
@@ -300,18 +305,25 @@ func main() {
 			return
 		}
 
-		select {
-		case queue <- req:
-			w.Header().Set("Content-Type", "application/json")
+		failures, err := database.ThumbnailFailures(r.Context(), req.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "Image not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			http.Error(w, "Database temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if failures >= db.MaxThumbnailFailures {
+			json.NewEncoder(w).Encode(map[string]string{"status": "excluded", "message": "Thumbnail failed 3 times"})
+			return
+		}
+		if enqueue(req) {
 			w.WriteHeader(http.StatusAccepted)
-			json.NewEncoder(w).Encode(map[string]string{
-				"status":  "accepted",
-				"message": "Thumbnail processing queued",
-			})
-			log.Printf("Enqueued request for ID %d", req.ID)
-		default:
+			json.NewEncoder(w).Encode(map[string]string{"status": "accepted", "message": "Thumbnail processing queued"})
+		} else {
 			http.Error(w, "Server is busy, try again later", http.StatusServiceUnavailable)
-			log.Printf("Queue full. Rejected request for ID %d", req.ID)
 		}
 	})
 

@@ -15,12 +15,13 @@ type Database struct {
 }
 
 const (
-	maxOpenConns    = 8
-	maxIdleConns    = 4
-	connMaxIdleTime = 5 * time.Minute
-	connMaxLifetime = 30 * time.Minute
-	queryTimeout    = 5 * time.Second
-	startupTimeout  = 30 * time.Second
+	maxOpenConns         = 8
+	maxIdleConns         = 4
+	connMaxIdleTime      = 5 * time.Minute
+	connMaxLifetime      = 30 * time.Minute
+	queryTimeout         = 5 * time.Second
+	startupTimeout       = 30 * time.Second
+	MaxThumbnailFailures = 3
 )
 
 // ThumbnailRecord represents a record in the database
@@ -72,10 +73,16 @@ func (d *Database) InitSchema() error {
 					created_at         TIMESTAMP      DEFAULT CURRENT_TIMESTAMP NOT NULL,
 					object_key         VARCHAR2(200),
 					encrypted_key      VARCHAR2(512),
+					thumbnail_failure_count NUMBER(10) DEFAULT 0 NOT NULL,
 					CONSTRAINT fk_image_uploader FOREIGN KEY (uploader_id) REFERENCES service_user (id)
 				)
 			';
 		END IF;
+        SELECT COUNT(*) INTO v_count FROM user_tab_columns
+        WHERE table_name = 'IMAGE' AND column_name = 'THUMBNAIL_FAILURE_COUNT';
+        IF v_count = 0 THEN
+            EXECUTE IMMEDIATE 'ALTER TABLE image ADD thumbnail_failure_count NUMBER(10) DEFAULT 0 NOT NULL';
+        END IF;
 	END;`
 
 	_, err := d.db.ExecContext(ctx, query)
@@ -89,7 +96,7 @@ func (d *Database) InitSchema() error {
 func (d *Database) UpdateThumbnail(parent context.Context, id int64, thumbnailURL string) error {
 	ctx, cancel := context.WithTimeout(parent, queryTimeout)
 	defer cancel()
-	query := `UPDATE IMAGE SET thumbnail_url = :1 WHERE id = :2`
+	query := `UPDATE IMAGE SET thumbnail_url = :1, thumbnail_failure_count = 0 WHERE id = :2`
 
 	result, err := d.db.ExecContext(ctx, query, thumbnailURL, id)
 	if err != nil {
@@ -133,9 +140,9 @@ func (d *Database) GetImageInfo(parent context.Context, id int64) (string, sql.N
 func (d *Database) GetPendingThumbnails(parent context.Context, limit int) ([]int64, error) {
 	ctx, cancel := context.WithTimeout(parent, queryTimeout)
 	defer cancel()
-	query := `SELECT id FROM image WHERE thumbnail_url IS NULL AND created_at < CURRENT_TIMESTAMP - INTERVAL '5' MINUTE FETCH FIRST :1 ROWS ONLY`
+	query := `SELECT id FROM image WHERE thumbnail_url IS NULL AND thumbnail_failure_count < :2 AND created_at < CURRENT_TIMESTAMP - INTERVAL '5' MINUTE FETCH FIRST :1 ROWS ONLY`
 
-	rows, err := d.db.QueryContext(ctx, query, limit)
+	rows, err := d.db.QueryContext(ctx, query, limit, MaxThumbnailFailures)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending thumbnails: %w", err)
 	}
@@ -182,4 +189,31 @@ func (d *Database) GetImageInfoByObjectKey(parent context.Context, objectKey str
 	}
 
 	return originalURL, objKey, encryptedKey, thumbnailURL, nil
+}
+
+// ThumbnailFailures is checked immediately before work, including requests already queued.
+func (d *Database) ThumbnailFailures(parent context.Context, id int64) (int, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+	var count int
+	err := d.db.QueryRowContext(ctx, `SELECT thumbnail_failure_count FROM image WHERE id = :1`, id).Scan(&count)
+	return count, err
+}
+
+// RecordThumbnailFailure persists the total failed processing attempts across restarts.
+func (d *Database) RecordThumbnailFailure(parent context.Context, id int64) (int, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
+	result, err := d.db.ExecContext(ctx, `UPDATE image SET thumbnail_failure_count = LEAST(thumbnail_failure_count + 1, :1) WHERE id = :2 AND thumbnail_url IS NULL`, MaxThumbnailFailures, id)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, sql.ErrNoRows
+	}
+	return d.ThumbnailFailures(ctx, id)
 }

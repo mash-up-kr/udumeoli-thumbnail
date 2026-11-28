@@ -62,3 +62,9 @@ The application requires the following environment variables to run:
   "thumbnail_url": "https://objectstorage.region.oraclecloud.com/n/namespace/b/bucket/o/thumb_123456789.jpg"
 }
 ```
+
+## Thumbnail failure limit
+
+Failed processing attempts are stored in `image.thumbnail_failure_count`. After three failures, both the five-minute scheduler and `/thumbnail` requests exclude the image. Queued requests recheck the persisted limit before processing, so a restart or a duplicate request cannot reset it. The API returns `200` with `status: excluded` for an excluded image; image reads and original fallback remain available.
+
+`InitSchema` adds the failure-count column if missing, preserving existing image records. Successful generation clears the count. After repairing an original object, an operator can explicitly reset `thumbnail_failure_count` to `0` to enable retries again.
