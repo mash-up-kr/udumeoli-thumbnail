@@ -32,15 +32,18 @@ previous="$binary.previous"
 test -s "$incoming"
 chmod 755 "$incoming"
 cp -p "$binary" "$previous"
-mv -f "$incoming" "$binary"
 
 rollback() {
   cp -p "$previous" "$binary"
+  sudo -n chcon -t bin_t "$binary" || true
   timeout 45s sudo -n systemctl restart thumbnailer || true
   echo 'Thumbnailer deployment failed; restored previous binary' >&2
   exit 1
 }
 
+mv -f "$incoming" "$binary"
+# SCP creates a user_home_t file; systemd cannot execute it with SELinux enforcing.
+sudo -n chcon -t bin_t "$binary" || rollback
 timeout 45s sudo -n systemctl restart thumbnailer || rollback
 for attempt in {1..10}; do
   if curl --fail --silent --show-error --max-time 3 http://127.0.0.1:8080/health >/dev/null; then
