@@ -2,47 +2,66 @@ name: Deploy to OCI Compute
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [main, master]
+  workflow_dispatch:
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
     steps:
-    - name: Check out code
-      uses: actions/checkout@v3
+      - name: Check out code
+        uses: actions/checkout@v4
 
-    - name: Set up Go
-      uses: actions/setup-go@v5
-      with:
-        go-version: '1.25.x'
-        cache: true
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: true
 
-    - name: Generate Swagger Docs
-      run: |
-        go install github.com/swaggo/swag/cmd/swag@latest
-        $(go env GOPATH)/bin/swag init
+      - name: Test
+        run: go test ./...
 
-    - name: Build Go binary for Linux
-      run: |
-        GOOS=linux GOARCH=amd64 go build -v -o thumbnailer main.go
+      - name: Generate Swagger docs
+        run: |
+          go install github.com/swaggo/swag/cmd/swag@latest
+          "$(go env GOPATH)/bin/swag" init
 
-    - name: Set up SSH key
-      run: |
-        mkdir -p ~/.ssh
-        # HEREDOC prevents newline issues with private keys
-        cat << 'EOF' > ~/.ssh/id_rsa
-        ${{ secrets.SERVER_SSH_KEY }}
-        EOF
-        chmod 600 ~/.ssh/id_rsa
+      - name: Build Linux binary
+        run: GOOS=linux GOARCH=amd64 go build -o thumbnailer main.go
 
-    - name: Stop Service before deployment
-      run: |
-        ssh -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_rsa ${{ secrets.SERVER_USERNAME }}@${{ secrets.SERVER_HOST }} "sudo systemctl stop thumbnailer || true"
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: thumbnailer-linux-amd64
+          path: thumbnailer
+          retention-days: 1
 
-    - name: Deploy binary via native SCP
-      run: |
-        scp -v -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_rsa thumbnailer ${{ secrets.SERVER_USERNAME }}@${{ secrets.SERVER_HOST }}:/home/${{ secrets.SERVER_USERNAME }}/app/thumbnailer
+  deploy-production:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: thumbnailer-linux-amd64
+      - name: Deploy and check production
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USERNAME: ${{ secrets.SERVER_USERNAME }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: bash scripts/deploy-thumbnailer.sh
 
-    - name: Restart Systemd Service via native SSH
-      run: |
-        ssh -v -o StrictHostKeyChecking=no -o BatchMode=yes -i ~/.ssh/id_rsa ${{ secrets.SERVER_USERNAME }}@${{ secrets.SERVER_HOST }} "sudo systemctl start thumbnailer && sudo systemctl status thumbnailer"
+  deploy-development:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: thumbnailer-linux-amd64
+      - name: Deploy and check development
+        env:
+          SERVER_HOST: ${{ secrets.DEV_SERVER_HOST }}
+          SERVER_USERNAME: ${{ secrets.DEV_SERVER_USERNAME }}
+          SERVER_SSH_KEY: ${{ secrets.DEV_SERVER_SSH_KEY }}
+        run: bash scripts/deploy-thumbnailer.sh
