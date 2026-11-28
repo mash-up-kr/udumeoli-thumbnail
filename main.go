@@ -11,9 +11,9 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"sync"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"thumbnailer/internal/crypto"
@@ -21,10 +21,10 @@ import (
 	"thumbnailer/internal/image"
 	"thumbnailer/internal/storage"
 
+	"github.com/joho/godotenv"
+	"github.com/swaggo/http-swagger"
 	_ "net/http/pprof"
 	_ "thumbnailer/docs"
-	"github.com/swaggo/http-swagger"
-	"github.com/joho/godotenv"
 )
 
 type ProcessRequest struct {
@@ -61,6 +61,21 @@ func isValidSignature(imageId string, expiresStr string, receivedSig string, mas
 
 	expectedSig := base64.RawURLEncoding.EncodeToString(expectedSigBytes)
 	return expectedSig == receivedSig
+}
+
+func imageCacheHeaders(expiresStr string, now time.Time) (string, string) {
+	expires, err := strconv.ParseInt(expiresStr, 10, 64)
+	if err != nil || expires <= now.Unix()+1 {
+		return "private, no-store", "0"
+	}
+
+	remaining := expires - now.Unix() - 1
+	const browserMaxAge = int64(300)
+	if remaining > browserMaxAge {
+		remaining = browserMaxAge
+	}
+	// Nginx uses the absolute deadline even when the response is cached near URL expiry.
+	return fmt.Sprintf("public, max-age=%d", remaining), fmt.Sprintf("@%d", expires-1)
 }
 
 // @title Nifty Galileo Thumbnail API
@@ -172,7 +187,7 @@ func main() {
 					log.Printf("Worker: Fatal (non-retriable) error for ID %d. Giving up immediately.", req.ID)
 					return
 				}
-				
+
 				if req.RetryCount < 3 {
 					req.RetryCount++
 					go func(r ProcessRequest) {
@@ -317,7 +332,6 @@ func main() {
 			return
 		}
 
-
 		ctx := r.Context()
 		originalURL, _, encryptedKeyNull, thumbnailURLNull, err := database.GetImageInfoByObjectKey(objectKey)
 		if err != nil {
@@ -351,7 +365,9 @@ func main() {
 		}
 		defer imgReader.Close()
 
-		w.Header().Set("Cache-Control", "public, max-age=31536000")
+		cacheControl, cacheExpires := imageCacheHeaders(expires, time.Now())
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("X-Accel-Expires", cacheExpires)
 		if strings.HasSuffix(strings.ToLower(targetKey), ".png") {
 			w.Header().Set("Content-Type", "image/png")
 		} else {
