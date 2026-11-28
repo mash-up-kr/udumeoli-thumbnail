@@ -39,6 +39,9 @@ jobs:
   deploy-production:
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: thumbnailer-production
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -54,6 +57,9 @@ jobs:
   deploy-development:
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: thumbnailer-development
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
