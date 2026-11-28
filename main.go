@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -141,7 +143,7 @@ func main() {
 
 		for range ticker.C {
 			log.Println("Scheduler: Checking for missing thumbnails...")
-			ids, err := database.GetPendingThumbnails(50) // Fetch up to 50 at a time
+			ids, err := database.GetPendingThumbnails(context.Background(), 50) // Fetch up to 50 at a time
 			if err != nil {
 				log.Printf("Scheduler: Failed to get pending thumbnails: %v", err)
 				continue
@@ -202,10 +204,10 @@ func main() {
 			}
 
 			// 1. Fetch info from DB
-			originalURL, _, encryptedKeyNull, thumbnailURLNull, err := database.GetImageInfo(req.ID)
+			originalURL, _, encryptedKeyNull, thumbnailURLNull, err := database.GetImageInfo(ctx, req.ID)
 			if err != nil {
 				// DB connection errors are retriable, but "no record found" is not
-				isRetriable := !strings.Contains(err.Error(), "no record found")
+				isRetriable := !errors.Is(err, sql.ErrNoRows)
 				handleFailure("Failed to get image info", err, isRetriable)
 				continue
 			}
@@ -256,7 +258,7 @@ func main() {
 			}
 
 			// 6. Save to Database (UPDATE)
-			if err := database.UpdateThumbnail(req.ID, thumbnailURL); err != nil {
+			if err := database.UpdateThumbnail(ctx, req.ID, thumbnailURL); err != nil {
 				handleFailure("Failed to update database", err, true)
 				continue
 			}
@@ -333,9 +335,16 @@ func main() {
 		}
 
 		ctx := r.Context()
-		originalURL, _, encryptedKeyNull, thumbnailURLNull, err := database.GetImageInfoByObjectKey(objectKey)
+		originalURL, _, encryptedKeyNull, thumbnailURLNull, err := database.GetImageInfoByObjectKey(ctx, objectKey)
 		if err != nil {
-			http.Error(w, "Image not found", http.StatusNotFound)
+			if errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "Image not found", http.StatusNotFound)
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				http.Error(w, "Database request timed out", http.StatusGatewayTimeout)
+			} else {
+				log.Printf("Failed to query image by object key: %v", err)
+				http.Error(w, "Database temporarily unavailable", http.StatusServiceUnavailable)
+			}
 			return
 		}
 

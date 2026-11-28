@@ -9,7 +9,7 @@ This is a Go application that provides a REST API to download an image from a UR
 - Auto-initialization of the database schema.
 
 ## Prerequisites
-- Go 1.20 or higher
+- Go 1.25 or higher
 - OCI API Key and configured `~/.oci/config`
 - Oracle Autonomous Database
 
@@ -20,7 +20,8 @@ The application requires the following environment variables to run:
 ### Required
 * `DB_DSN`: Oracle Database connection string.
   * **Format**: `oracle://username:password@host:port/service`
-  * **Example**: `oracle://admin:Secret123@adb.ap-seoul-1.oraclecloud.com:1522/my_atp_high`
+  * **Example**: `oracle://admin:Secret123@adb.ap-seoul-1.oraclecloud.com:1522/my_atp_tp`
+  * Use the `TP` service for the short image metadata queries. The application limits the pool to 8 open connections and 4 idle connections, retires connections after 30 minutes, and gives each regular database operation a 5-second deadline.
 * `OCI_BUCKET_NAME`: The name of the OCI Object Storage bucket where thumbnails will be saved.
   * **Example**: `thumbnail-bucket`
 

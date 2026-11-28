@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -12,6 +13,15 @@ import (
 type Database struct {
 	db *sql.DB
 }
+
+const (
+	maxOpenConns    = 8
+	maxIdleConns    = 4
+	connMaxIdleTime = 5 * time.Minute
+	connMaxLifetime = 30 * time.Minute
+	queryTimeout    = 5 * time.Second
+	startupTimeout  = 30 * time.Second
+)
 
 // ThumbnailRecord represents a record in the database
 type ThumbnailRecord struct {
@@ -28,8 +38,15 @@ func NewDatabase(dsn string) (*Database, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(maxIdleConns)
+	db.SetConnMaxIdleTime(connMaxIdleTime)
+	db.SetConnMaxLifetime(connMaxLifetime)
 
-	if err := db.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
 
@@ -38,6 +55,8 @@ func NewDatabase(dsn string) (*Database, error) {
 
 // InitSchema creates the image table if it doesn't exist
 func (d *Database) InitSchema() error {
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
 	query := `
 	DECLARE
 		v_count NUMBER;
@@ -59,7 +78,7 @@ func (d *Database) InitSchema() error {
 		END IF;
 	END;`
 
-	_, err := d.db.Exec(query)
+	_, err := d.db.ExecContext(ctx, query)
 	if err != nil {
 		return fmt.Errorf("failed to init schema: %w", err)
 	}
@@ -67,10 +86,12 @@ func (d *Database) InitSchema() error {
 }
 
 // UpdateThumbnail updates the thumbnail URL and object key for an existing image record
-func (d *Database) UpdateThumbnail(id int64, thumbnailURL string) error {
+func (d *Database) UpdateThumbnail(parent context.Context, id int64, thumbnailURL string) error {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
 	query := `UPDATE IMAGE SET thumbnail_url = :1 WHERE id = :2`
 
-	result, err := d.db.Exec(query, thumbnailURL, id)
+	result, err := d.db.ExecContext(ctx, query, thumbnailURL, id)
 	if err != nil {
 		return fmt.Errorf("failed to update thumbnail record: %w", err)
 	}
@@ -87,7 +108,9 @@ func (d *Database) UpdateThumbnail(id int64, thumbnailURL string) error {
 }
 
 // GetImageInfo fetches the original URL, original object key, encrypted KMS key, and thumbnail URL for an image
-func (d *Database) GetImageInfo(id int64) (string, sql.NullString, sql.NullString, sql.NullString, error) {
+func (d *Database) GetImageInfo(parent context.Context, id int64) (string, sql.NullString, sql.NullString, sql.NullString, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
 	query := `SELECT original_url, object_key, encrypted_key, thumbnail_url FROM image WHERE id = :1`
 
 	var originalURL string
@@ -95,10 +118,10 @@ func (d *Database) GetImageInfo(id int64) (string, sql.NullString, sql.NullStrin
 	var encryptedKey sql.NullString
 	var thumbnailURL sql.NullString
 
-	err := d.db.QueryRow(query, id).Scan(&originalURL, &objectKey, &encryptedKey, &thumbnailURL)
+	err := d.db.QueryRowContext(ctx, query, id).Scan(&originalURL, &objectKey, &encryptedKey, &thumbnailURL)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return "", sql.NullString{}, sql.NullString{}, sql.NullString{}, fmt.Errorf("no record found with ID %d", id)
+			return "", sql.NullString{}, sql.NullString{}, sql.NullString{}, fmt.Errorf("no record found with ID %d: %w", id, err)
 		}
 		return "", sql.NullString{}, sql.NullString{}, sql.NullString{}, fmt.Errorf("failed to query image info: %w", err)
 	}
@@ -107,10 +130,12 @@ func (d *Database) GetImageInfo(id int64) (string, sql.NullString, sql.NullStrin
 }
 
 // GetPendingThumbnails fetches IDs of images that are missing thumbnails and are older than 5 minutes
-func (d *Database) GetPendingThumbnails(limit int) ([]int64, error) {
+func (d *Database) GetPendingThumbnails(parent context.Context, limit int) ([]int64, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
 	query := `SELECT id FROM image WHERE thumbnail_url IS NULL AND created_at < CURRENT_TIMESTAMP - INTERVAL '5' MINUTE FETCH FIRST :1 ROWS ONLY`
-	
-	rows, err := d.db.Query(query, limit)
+
+	rows, err := d.db.QueryContext(ctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pending thumbnails: %w", err)
 	}
@@ -124,7 +149,7 @@ func (d *Database) GetPendingThumbnails(limit int) ([]int64, error) {
 		}
 		ids = append(ids, id)
 	}
-	
+
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("row iteration error: %w", err)
 	}
@@ -138,7 +163,9 @@ func (d *Database) Close() error {
 }
 
 // GetImageInfoByObjectKey fetches the original URL, original object key, encrypted KMS key, and thumbnail URL for an image by object key
-func (d *Database) GetImageInfoByObjectKey(objectKey string) (string, sql.NullString, sql.NullString, sql.NullString, error) {
+func (d *Database) GetImageInfoByObjectKey(parent context.Context, objectKey string) (string, sql.NullString, sql.NullString, sql.NullString, error) {
+	ctx, cancel := context.WithTimeout(parent, queryTimeout)
+	defer cancel()
 	query := `SELECT original_url, object_key, encrypted_key, thumbnail_url FROM image WHERE object_key = :1`
 
 	var originalURL string
@@ -146,10 +173,10 @@ func (d *Database) GetImageInfoByObjectKey(objectKey string) (string, sql.NullSt
 	var encryptedKey sql.NullString
 	var thumbnailURL sql.NullString
 
-	err := d.db.QueryRow(query, objectKey).Scan(&originalURL, &objKey, &encryptedKey, &thumbnailURL)
+	err := d.db.QueryRowContext(ctx, query, objectKey).Scan(&originalURL, &objKey, &encryptedKey, &thumbnailURL)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return "", sql.NullString{}, sql.NullString{}, sql.NullString{}, fmt.Errorf("no record found with object_key %s", objectKey)
+			return "", sql.NullString{}, sql.NullString{}, sql.NullString{}, fmt.Errorf("no record found with object_key %s: %w", objectKey, err)
 		}
 		return "", sql.NullString{}, sql.NullString{}, sql.NullString{}, fmt.Errorf("failed to query image info: %w", err)
 	}
